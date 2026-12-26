@@ -1,7 +1,7 @@
 use crate::cache::{self, CachedPage};
 use async_imap::{imap_proto::types::BodyStructure, types::Flag, Client, Session};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use futures::StreamExt;
+use futures::{StreamExt, TryStreamExt};
 use keyring::Entry;
 use lettre::{
     message::{
@@ -70,6 +70,7 @@ pub struct MessageSummary {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MessagePage {
+    pub(crate) uid_validity: Option<u32>,
     pub(crate) items: Vec<MessageSummary>,
     pub(crate) total: u32,
     pub(crate) unseen: u32,
@@ -153,6 +154,7 @@ pub struct WatchState(Mutex<Option<tauri::async_runtime::JoinHandle<()>>>);
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OutgoingMessage {
+    account_email: String,
     to: String,
     subject: String,
     text: String,
@@ -184,8 +186,6 @@ fn load_account() -> Result<(Account, String), String> {
                 .map_err(|_| "Не удалось открыть хранилище паролей".to_string())?
                 .get_password()
                 .map_err(|_| "Пароль приложения не найден".to_string())?;
-            // The CLI-created macOS item can prompt on every rebuilt app. Keep a
-            // separate native item for the app and use the old one only to migrate.
             let _ = app_entry.set_password(&password);
             password
         }
@@ -453,44 +453,46 @@ pub async fn replace_account(account: Account, password: String) -> Result<(), S
     if account.email.trim().is_empty() || password.is_empty() {
         return Err("Укажите адрес и пароль приложения".to_string());
     }
-    let previous = load_account().ok();
+    static REPLACING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _guard = REPLACING.lock().await;
+    let previous = read_account().ok();
     let (_, mut candidate) = connect_with(account.clone(), password.clone()).await?;
     candidate
         .logout()
         .await
         .map_err(|error| format!("Не удалось завершить проверку аккаунта: {error}"))?;
 
-    Entry::new(APP_KEYRING_SERVICE, &account.email)
-        .map_err(|_| "Не удалось открыть хранилище паролей".to_string())?
-        .set_password(&password)
-        .map_err(|_| "Не удалось сохранить пароль".to_string())?;
-    if let Err(error) = Entry::new(CLI_KEYRING_SERVICE, &account.email)
-        .and_then(|entry| entry.set_password(&password))
-    {
-        let _ = Entry::new(APP_KEYRING_SERVICE, &account.email)
-            .and_then(|entry| entry.delete_credential());
-        return Err(format!(
-            "Не удалось сохранить пароль для email-cli: {error}"
-        ));
-    }
-    if let Err(error) = write_account(&account) {
-        if let Some((_, old_password)) = previous
-            .as_ref()
-            .filter(|(old, _)| old.email == account.email)
-        {
-            let _ = Entry::new(APP_KEYRING_SERVICE, &account.email)
-                .and_then(|entry| entry.set_password(old_password));
-            let _ = Entry::new(CLI_KEYRING_SERVICE, &account.email)
-                .and_then(|entry| entry.set_password(old_password));
-        } else {
-            let _ = Entry::new(APP_KEYRING_SERVICE, &account.email)
-                .and_then(|entry| entry.delete_credential());
-            let _ = Entry::new(CLI_KEYRING_SERVICE, &account.email)
-                .and_then(|entry| entry.delete_credential());
-        }
-        return Err(error);
-    }
-    if let Some((previous, _)) = previous.filter(|(old, _)| old.email != account.email) {
+    let entries = [APP_KEYRING_SERVICE, CLI_KEYRING_SERVICE]
+        .map(|service| Entry::new(service, &account.email));
+    let entries = entries
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| "Не удалось открыть хранилище паролей")?;
+    let previous_passwords = entries
+        .iter()
+        .map(|entry| match entry.get_password() {
+            Ok(value) => Ok(Some(value)),
+            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(_) => Err("Не удалось прочитать прежний пароль".to_string()),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    replace_credentials(
+        &previous_passwords,
+        &password,
+        |index, value| {
+            let result = match value {
+                Some(value) => entries[index].set_password(value),
+                None => entries[index].delete_credential(),
+            };
+            match result {
+                Ok(()) | Err(keyring::Error::NoEntry) if value.is_none() => Ok(()),
+                Ok(()) => Ok(()),
+                Err(_) => Err("Хранилище отклонило запись".into()),
+            }
+        },
+        || write_account(&account),
+    )?;
+    if let Some(previous) = previous.filter(|old| old.email != account.email) {
         cache::purge(&previous.email);
         let _ = Entry::new(APP_KEYRING_SERVICE, &previous.email)
             .and_then(|entry| entry.delete_credential());
@@ -563,7 +565,7 @@ pub async fn list_folders() -> Result<Vec<Folder>, String> {
         };
         rank(a).cmp(&rank(b)).then_with(|| a.name.cmp(&b.name))
     });
-    let _ = session.logout().await;
+    finish_session(&mut session, Duration::from_secs(2)).await;
     let _ = cache::write_folders(&account.email, &folders);
     Ok(folders)
 }
@@ -576,7 +578,7 @@ pub fn get_cached_folders() -> Result<Vec<Folder>, String> {
 
 fn folder_name(name: String) -> Result<String, String> {
     let name = name.trim();
-    if name.is_empty() || name.len() > 80 || name.contains(['\r', '\n']) {
+    if name.is_empty() || name.chars().count() > 80 || name.contains(['\r', '\n']) {
         return Err("Введите название папки длиной до 80 символов".to_string());
     }
     Ok(utf7_imap::encode_utf7_imap(name.to_string()))
@@ -601,7 +603,7 @@ pub async fn create_folder(name: String) -> Result<Vec<Folder>, String> {
         .create(encoded)
         .await
         .map_err(|error| error.to_string())?;
-    let _ = session.logout().await;
+    finish_session(&mut session, Duration::from_secs(2)).await;
     list_folders().await
 }
 
@@ -614,7 +616,7 @@ pub async fn rename_folder(raw_path: String, name: String) -> Result<Vec<Folder>
         .rename(&raw_path, encoded)
         .await
         .map_err(|error| error.to_string())?;
-    let _ = session.logout().await;
+    finish_session(&mut session, Duration::from_secs(2)).await;
     list_folders().await
 }
 
@@ -626,7 +628,7 @@ pub async fn delete_folder(raw_path: String) -> Result<Vec<Folder>, String> {
         .delete(&raw_path)
         .await
         .map_err(|error| error.to_string())?;
-    let _ = session.logout().await;
+    finish_session(&mut session, Duration::from_secs(2)).await;
     list_folders().await
 }
 
@@ -650,6 +652,7 @@ pub fn search_cached_messages(
     items.sort_by(|left, right| right.date.cmp(&left.date));
     items.truncate(60);
     Ok(MessagePage {
+        uid_validity: cache::read_page(&account.email, &raw_path).and_then(|p| p.uid_validity),
         total: items.len() as u32,
         unseen: items.iter().filter(|message| !message.seen).count() as u32,
         items,
@@ -701,10 +704,7 @@ pub async fn list_messages(
         .ok()
         .and_then(|status| status.unseen)
         .unwrap_or_default();
-    let mailbox = session
-        .select(&raw_path)
-        .await
-        .map_err(|error| format!("Не удалось открыть папку: {error}"))?;
+    let mailbox = select_mailbox(&mut session, &account.email, &raw_path, None).await?;
     let search = message_search(label.as_deref(), query.as_deref())?;
     let filtered = search != "ALL";
     let (items, total) = if filtered {
@@ -742,8 +742,9 @@ pub async fn list_messages(
             mailbox.exists,
         )
     };
-    let _ = session.logout().await;
+    finish_session(&mut session, Duration::from_secs(2)).await;
     let page = MessagePage {
+        uid_validity: mailbox.uid_validity,
         items,
         total,
         unseen,
@@ -764,16 +765,17 @@ pub async fn list_messages(
 }
 
 #[tauri::command]
-pub async fn get_message(raw_path: String, uid: u32) -> Result<MessageDetail, String> {
-    let (account, _) = load_account()?;
+pub async fn get_message(
+    raw_path: String,
+    uid: u32,
+    context: MessageContext,
+) -> Result<MessageDetail, String> {
+    let (account, mut session) = connect_context(&context).await?;
+    let mailbox = select_mailbox(&mut session, &account.email, &raw_path, Some(&context)).await?;
     if let Some(detail) = cache::read_detail(&account.email, &raw_path, uid) {
+        finish_session(&mut session, Duration::from_secs(2)).await;
         return Ok(detail);
     }
-    let (_, mut session) = connect().await?;
-    let mailbox = session
-        .select(&raw_path)
-        .await
-        .map_err(|error| error.to_string())?;
     let stream = session
         .uid_fetch(
             uid.to_string(),
@@ -840,17 +842,18 @@ pub async fn get_message(raw_path: String, uid: u32) -> Result<MessageDetail, St
             })
             .collect(),
     };
-    let _ = session.logout().await;
+    finish_session(&mut session, Duration::from_secs(2)).await;
     let _ = cache::write_detail(&account.email, &raw_path, mailbox.uid_validity, &detail);
     Ok(detail)
 }
 
-async fn fetch_raw_message(raw_path: &str, uid: u32) -> Result<Vec<u8>, String> {
-    let (_, mut session) = connect().await?;
-    session
-        .select(raw_path)
-        .await
-        .map_err(|error| error.to_string())?;
+async fn fetch_raw_message(
+    raw_path: &str,
+    uid: u32,
+    context: &MessageContext,
+) -> Result<Vec<u8>, String> {
+    let (account, mut session) = connect_context(context).await?;
+    select_mailbox(&mut session, &account.email, &raw_path, Some(&context)).await?;
     let stream = session
         .uid_fetch(uid.to_string(), "(UID BODY.PEEK[])")
         .await
@@ -861,7 +864,7 @@ async fn fetch_raw_message(raw_path: &str, uid: u32) -> Result<Vec<u8>, String> 
         .find_map(Result::ok)
         .and_then(|fetch| fetch.body().map(ToOwned::to_owned))
         .ok_or("Письмо не найдено")?;
-    let _ = session.logout().await;
+    finish_session(&mut session, Duration::from_secs(2)).await;
     Ok(raw)
 }
 
@@ -901,9 +904,10 @@ pub async fn save_attachment(
     uid: u32,
     attachment_id: u32,
     destination: String,
+    context: MessageContext,
 ) -> Result<String, String> {
     let destination = PathBuf::from(destination);
-    let raw = fetch_raw_message(&raw_path, uid).await?;
+    let raw = fetch_raw_message(&raw_path, uid, &context).await?;
     write_attachment(&raw, attachment_id, &destination)?;
     Ok(destination.to_string_lossy().to_string())
 }
@@ -914,6 +918,7 @@ pub async fn open_attachment(
     uid: u32,
     attachment_id: u32,
     filename: String,
+    context: MessageContext,
 ) -> Result<String, String> {
     let destination = dirs::cache_dir()
         .ok_or("Не удалось определить папку кеша")?
@@ -923,7 +928,7 @@ pub async fn open_attachment(
             "{uid}-{attachment_id}-{}",
             safe_filename(&filename)
         ));
-    let raw = fetch_raw_message(&raw_path, uid).await?;
+    let raw = fetch_raw_message(&raw_path, uid, &context).await?;
     write_attachment(&raw, attachment_id, &destination)?;
     Ok(destination.to_string_lossy().to_string())
 }
@@ -932,8 +937,9 @@ pub async fn open_attachment(
 pub async fn prepare_image_previews(
     raw_path: String,
     uid: u32,
+    context: MessageContext,
 ) -> Result<Vec<AttachmentPreview>, String> {
-    let raw = fetch_raw_message(&raw_path, uid).await?;
+    let raw = fetch_raw_message(&raw_path, uid, &context).await?;
     let message = MessageParser::default()
         .parse(&raw)
         .ok_or("Не удалось разобрать письмо")?;
@@ -970,12 +976,16 @@ pub async fn save_all_attachments(
     raw_path: String,
     uid: u32,
     directory: String,
+    context: MessageContext,
 ) -> Result<usize, String> {
-    let raw = fetch_raw_message(&raw_path, uid).await?;
+    let raw = fetch_raw_message(&raw_path, uid, &context).await?;
+    save_all_raw(&raw, Path::new(&directory))
+}
+
+fn save_all_raw(raw: &[u8], directory: &Path) -> Result<usize, String> {
     let message = MessageParser::default()
         .parse(&raw)
         .ok_or("Не удалось разобрать письмо")?;
-    let directory = PathBuf::from(directory);
     fs::create_dir_all(&directory).map_err(|error| format!("Не удалось создать папку: {error}"))?;
     for (id, part) in message.attachments().enumerate() {
         let extension = part
@@ -995,8 +1005,7 @@ pub async fn save_all_attachments(
             part.attachment_name()
                 .unwrap_or(&format!("Вложение {}{extension}", id + 1)),
         );
-        fs::write(directory.join(filename), part.contents())
-            .map_err(|error| format!("Не удалось сохранить вложение: {error}"))?;
+        write_unique_attachment(directory, &filename, part.contents())?;
     }
     Ok(message.attachment_count())
 }
@@ -1028,16 +1037,21 @@ pub fn inspect_attachments(paths: Vec<String>) -> Result<Vec<LocalAttachment>, S
 pub async fn prepare_forward_attachments(
     raw_path: String,
     uid: u32,
+    context: MessageContext,
 ) -> Result<Vec<LocalAttachment>, String> {
-    let raw = fetch_raw_message(&raw_path, uid).await?;
+    let raw = fetch_raw_message(&raw_path, uid, &context).await?;
+    let base = dirs::cache_dir()
+        .ok_or("Не удалось определить папку кеша")?
+        .join("yandex-mail")
+        .join("forward");
+    forward_raw(&raw, &base, uid)
+}
+
+fn forward_raw(raw: &[u8], base: &Path, uid: u32) -> Result<Vec<LocalAttachment>, String> {
     let message = MessageParser::default()
         .parse(&raw)
         .ok_or("Не удалось разобрать письмо")?;
-    let root = dirs::cache_dir()
-        .ok_or("Не удалось определить папку кеша")?
-        .join("yandex-mail")
-        .join("forward")
-        .join(uid.to_string());
+    let root = unique_draft_directory(base, uid)?;
     message
         .attachments()
         .enumerate()
@@ -1114,48 +1128,8 @@ pub async fn rename_label(
         return get_cached_labels();
     }
     let (account, mut session) = connect().await?;
-    let mailboxes = session
-        .list(Some(""), Some("*"))
-        .await
-        .map_err(|error| error.to_string())?
-        .collect::<Vec<_>>()
-        .await
-        .into_iter()
-        .filter_map(Result::ok)
-        .filter(|name| {
-            !name
-                .attributes()
-                .iter()
-                .any(|attribute| matches!(attribute, async_imap::types::NameAttribute::NoSelect))
-        })
-        .map(|name| name.name().to_string())
-        .collect::<Vec<_>>();
-    for mailbox in &mailboxes {
-        session
-            .select(mailbox)
-            .await
-            .map_err(|error| error.to_string())?;
-        let mut uids = session
-            .uid_search(format!("KEYWORD {old_encoded}"))
-            .await
-            .map_err(|error| error.to_string())?
-            .into_iter()
-            .collect::<Vec<_>>();
-        if !uids.is_empty() {
-            let set = uid_set(&mut uids);
-            let add = session
-                .uid_store(&set, format!("+FLAGS.SILENT ({new_encoded})"))
-                .await
-                .map_err(|error| error.to_string())?;
-            let _: Vec<_> = add.collect().await;
-            let remove = session
-                .uid_store(&set, format!("-FLAGS.SILENT ({old_encoded})"))
-                .await
-                .map_err(|error| error.to_string())?;
-            let _: Vec<_> = remove.collect().await;
-        }
-    }
-    let _ = session.logout().await;
+    let mailboxes = change_label_mailboxes(&mut session, &old_encoded, Some(&new_encoded)).await?;
+    finish_session(&mut session, Duration::from_secs(2)).await;
     for mailbox in mailboxes {
         cache::rename_message_label(&account.email, &mailbox, old_name, new_name);
     }
@@ -1163,30 +1137,15 @@ pub async fn rename_label(
 }
 
 #[tauri::command]
-pub async fn delete_label(raw_path: String, name: String) -> Result<Vec<Label>, String> {
+pub async fn delete_label(_raw_path: String, name: String) -> Result<Vec<Label>, String> {
     let name = name.trim();
     let encoded = encode_label(name)?;
     let (account, mut session) = connect().await?;
-    session
-        .select(&raw_path)
-        .await
-        .map_err(|error| error.to_string())?;
-    let mut uids = session
-        .uid_search(format!("KEYWORD {encoded}"))
-        .await
-        .map_err(|error| error.to_string())?
-        .into_iter()
-        .collect::<Vec<_>>();
-    if !uids.is_empty() {
-        let set = uid_set(&mut uids);
-        let remove = session
-            .uid_store(&set, format!("-FLAGS.SILENT ({encoded})"))
-            .await
-            .map_err(|error| error.to_string())?;
-        let _: Vec<_> = remove.collect().await;
+    let mailboxes = change_label_mailboxes(&mut session, &encoded, None).await?;
+    finish_session(&mut session, Duration::from_secs(2)).await;
+    for mailbox in mailboxes {
+        cache::delete_message_label(&account.email, &mailbox, name);
     }
-    let _ = session.logout().await;
-    cache::delete_message_label(&account.email, &raw_path, name);
     cache::delete_label(&account.email, name)
 }
 
@@ -1196,25 +1155,20 @@ pub async fn set_flag(
     uid: u32,
     flag: String,
     enabled: bool,
+    context: MessageContext,
 ) -> Result<(), String> {
-    let (_, mut session) = connect().await?;
-    session
-        .select(&raw_path)
-        .await
-        .map_err(|error| error.to_string())?;
-    let value = match flag.as_str() {
-        "seen" => "\\Seen",
-        "flagged" => "\\Flagged",
-        _ => return Err("Неизвестный флаг".to_string()),
-    };
-    let query = format!("{}FLAGS.SILENT ({value})", if enabled { "+" } else { "-" });
-    let stream = session
-        .uid_store(uid.to_string(), query)
-        .await
-        .map_err(|error| error.to_string())?;
-    let _: Vec<_> = stream.collect().await;
-    let _ = session.logout().await;
-    Ok(())
+    apply_message_action(
+        raw_path,
+        MessageSelection::Uids { uids: vec![uid] },
+        match flag.as_str() {
+            "seen" => MessageAction::Seen { enabled },
+            "flagged" => MessageAction::Flagged { enabled },
+            _ => return Err("Неизвестный флаг".into()),
+        },
+        context,
+    )
+    .await
+    .map(|_| ())
 }
 
 #[tauri::command]
@@ -1223,39 +1177,36 @@ pub async fn set_label(
     uid: u32,
     label: String,
     enabled: bool,
+    context: MessageContext,
 ) -> Result<(), String> {
-    let encoded = encode_label(&label)?;
-    let (_, mut session) = connect().await?;
-    session
-        .select(&raw_path)
-        .await
-        .map_err(|error| error.to_string())?;
-    let query = format!(
-        "{}FLAGS.SILENT ({encoded})",
-        if enabled { "+" } else { "-" }
-    );
-    let stream = session
-        .uid_store(uid.to_string(), query)
-        .await
-        .map_err(|error| error.to_string())?;
-    let _: Vec<_> = stream.collect().await;
-    let _ = session.logout().await;
-    Ok(())
+    apply_message_action(
+        raw_path,
+        MessageSelection::Uids { uids: vec![uid] },
+        MessageAction::Label {
+            name: label,
+            enabled,
+        },
+        context,
+    )
+    .await
+    .map(|_| ())
 }
 
 #[tauri::command]
-pub async fn move_message(raw_path: String, uid: u32, destination: String) -> Result<(), String> {
-    let (_, mut session) = connect().await?;
-    session
-        .select(&raw_path)
-        .await
-        .map_err(|error| error.to_string())?;
-    session
-        .uid_mv(uid.to_string(), destination)
-        .await
-        .map_err(|error| error.to_string())?;
-    let _ = session.logout().await;
-    Ok(())
+pub async fn move_message(
+    raw_path: String,
+    uid: u32,
+    destination: String,
+    context: MessageContext,
+) -> Result<(), String> {
+    apply_message_action(
+        raw_path,
+        MessageSelection::Uids { uids: vec![uid] },
+        MessageAction::Move { destination },
+        context,
+    )
+    .await
+    .map(|_| ())
 }
 
 fn uid_set(uids: &mut Vec<u32>) -> String {
@@ -1321,11 +1272,9 @@ async fn execute_message_action(
     raw_path: &str,
     selection: MessageSelection,
     action: MessageAction,
+    context: &MessageContext,
 ) -> Result<(Vec<u32>, &'static str, Option<bool>, Option<String>), String> {
-    session
-        .select(raw_path)
-        .await
-        .map_err(|error| error.to_string())?;
+    select_mailbox(session, &context.account_email, raw_path, Some(context)).await?;
     let mut uids = match selection {
         MessageSelection::Uids { uids } => uids,
         MessageSelection::All { label, query } => session
@@ -1342,11 +1291,7 @@ async fn execute_message_action(
     let (cache_action, cache_enabled, cache_value) = match action {
         MessageAction::Seen { enabled } => {
             let query = format!("{}FLAGS.SILENT (\\Seen)", if enabled { "+" } else { "-" });
-            let stream = session
-                .uid_store(&set, query)
-                .await
-                .map_err(|error| error.to_string())?;
-            let _: Vec<_> = stream.collect().await;
+            store_flags(session, &set, &query).await?;
             ("seen", Some(enabled), None)
         }
         MessageAction::Flagged { enabled } => {
@@ -1354,11 +1299,7 @@ async fn execute_message_action(
                 "{}FLAGS.SILENT (\\Flagged)",
                 if enabled { "+" } else { "-" }
             );
-            let stream = session
-                .uid_store(&set, query)
-                .await
-                .map_err(|error| error.to_string())?;
-            let _: Vec<_> = stream.collect().await;
+            store_flags(session, &set, &query).await?;
             ("flagged", Some(enabled), None)
         }
         MessageAction::Label { name, enabled } => {
@@ -1367,11 +1308,7 @@ async fn execute_message_action(
                 "{}FLAGS.SILENT ({encoded})",
                 if enabled { "+" } else { "-" }
             );
-            let stream = session
-                .uid_store(&set, query)
-                .await
-                .map_err(|error| error.to_string())?;
-            let _: Vec<_> = stream.collect().await;
+            store_flags(session, &set, &query).await?;
             ("label", Some(enabled), Some(name))
         }
         MessageAction::Move { destination } => {
@@ -1417,17 +1354,18 @@ pub async fn apply_message_action(
     raw_path: String,
     selection: MessageSelection,
     action: MessageAction,
+    context: MessageContext,
 ) -> Result<ActionResult, String> {
-    let (account, mut session) = connect().await?;
+    let (account, mut session) = connect_context(&context).await?;
     let result = tokio::time::timeout(
         TIMEOUT,
-        execute_message_action(&mut session, &raw_path, selection, action),
+        execute_message_action(&mut session, &raw_path, selection, action, &context),
     )
     .await;
     let (uids, cache_action, cache_enabled, cache_value) = match result {
         Ok(result) => result?,
         Err(_) => {
-            let _ = tokio::time::timeout(Duration::from_secs(2), session.logout()).await;
+            finish_session(&mut session, Duration::from_secs(2)).await;
             return Err(
                 "ACTION_OUTCOME_UNKNOWN: Сервер не подтвердил результат действия вовремя"
                     .to_string(),
@@ -1436,7 +1374,7 @@ pub async fn apply_message_action(
     };
     let affected = uids.len();
     let uid_lookup = uids.iter().copied().collect::<HashSet<_>>();
-    let _ = session.logout().await;
+    finish_session(&mut session, Duration::from_secs(2)).await;
     if affected > 0 {
         cache::update_messages(
             &account.email,
@@ -1455,6 +1393,7 @@ pub fn watch_folder(
     app: AppHandle,
     state: State<'_, WatchState>,
     raw_path: String,
+    account_email: String,
 ) -> Result<(), String> {
     let mut current = state
         .0
@@ -1464,34 +1403,25 @@ pub fn watch_folder(
         handle.abort();
     }
     let handle = tauri::async_runtime::spawn(async move {
-        loop {
-            let Ok((_, mut session)) = connect().await else {
-                tokio::time::sleep(Duration::from_secs(3)).await;
-                continue;
-            };
-            let supports_idle = session
-                .capabilities()
-                .await
-                .map(|capabilities| capabilities.has_str("IDLE"))
-                .unwrap_or(false);
-            if !supports_idle || session.select(&raw_path).await.is_err() {
-                let _ = session.logout().await;
-                return;
-            }
-            let mut idle = session.idle();
-            if idle.init().await.is_err() {
-                return;
-            }
-            let (wait, _interrupt) = idle.wait();
-            let changed = matches!(
-                wait.await,
-                Ok(async_imap::extensions::idle::IdleResponse::NewData(_))
-            );
-            let _ = idle.done().await;
-            if changed {
-                let _ = app.emit("mail-changed", &raw_path);
-            }
-        }
+        watch_loop(
+            || async {
+                let (account, password) = load_account()?;
+                check_account(&account.email, &account_email)?;
+                connect_with(account, password)
+                    .await
+                    .map(|(_, session)| session)
+            },
+            &raw_path,
+            || {
+                let _ = app.emit(
+                    "mail-changed",
+                    serde_json::json!({"rawPath": raw_path, "accountEmail": account_email}),
+                );
+            },
+            Duration::from_secs(3),
+            Duration::from_secs(30),
+        )
+        .await;
     });
     *current = Some(handle);
     Ok(())
@@ -1511,6 +1441,7 @@ pub fn stop_watching(state: State<'_, WatchState>) -> Result<(), String> {
 }
 
 fn build_outgoing(from_email: &str, outgoing: OutgoingMessage) -> Result<Message, String> {
+    check_account(from_email, &outgoing.account_email)?;
     if outgoing.to.trim().is_empty() || outgoing.subject.contains(['\r', '\n']) {
         return Err("Укажите получателя и корректную тему".to_string());
     }
@@ -1574,6 +1505,10 @@ fn build_outgoing(from_email: &str, outgoing: OutgoingMessage) -> Result<Message
         .map_err(|error| format!("Не удалось подготовить письмо: {error}"))
 }
 
+fn submission_refused(error: &lettre::transport::smtp::Error) -> bool {
+    error.is_permanent() || error.is_transient()
+}
+
 #[tauri::command]
 pub async fn send_message(outgoing: OutgoingMessage) -> Result<(), String> {
     let (account, password) = load_account()?;
@@ -1583,11 +1518,29 @@ pub async fn send_message(outgoing: OutgoingMessage) -> Result<(), String> {
         .port(account.smtp_port)
         .credentials(Credentials::new(account.email, password))
         .build();
-    tokio::time::timeout(TIMEOUT, transport.send(message))
-        .await
-        .map_err(|_| "Сервер отправки не ответил вовремя".to_string())?
-        .map(|_| ())
-        .map_err(|error| format!("Не удалось отправить письмо: {error}"))
+    match tokio::time::timeout(TIMEOUT, transport.test_connection()).await {
+        Ok(Ok(true)) => {}
+        Ok(Ok(false)) => {
+            return Err("Не удалось отправить письмо: сервер отправки не отвечает".to_string())
+        }
+        Ok(Err(error)) => return Err(format!("Не удалось отправить письмо: {error}")),
+        Err(_) => {
+            return Err(
+                "Не удалось отправить письмо: сервер отправки не ответил вовремя".to_string(),
+            )
+        }
+    }
+    match tokio::time::timeout(TIMEOUT, transport.send(message)).await {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(error)) if submission_refused(&error) => {
+            Err(format!("Не удалось отправить письмо: {error}"))
+        }
+        Ok(Err(_)) | Err(_) => Err(
+            "SEND_OUTCOME_UNKNOWN: Сервер отправки не подтвердил приём письма. Письмо могло уйти: \
+             проверьте «Отправленные», прежде чем отправлять ещё раз"
+                .to_string(),
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -1620,6 +1573,7 @@ mod tests {
         let message = build_outgoing(
             "sender@example.com",
             OutgoingMessage {
+                account_email: "sender@example.com".into(),
                 to: "receiver@example.com".to_string(),
                 subject: "Тема проверки".to_string(),
                 text: "Привет, мир!".to_string(),
@@ -1674,6 +1628,12 @@ mod tests {
 
     #[test]
     fn folder_names_are_validated_and_encoded() {
+        let cyrillic = "я".repeat(80);
+        assert_eq!(
+            folder_name(cyrillic.clone()).unwrap(),
+            utf7_imap::encode_utf7_imap(cyrillic)
+        );
+        assert!(folder_name("я".repeat(81)).is_err());
         assert_eq!(folder_name(" Тест ".to_string()).unwrap(), "&BCIENQRBBEI-");
         assert!(folder_name("bad\nname".to_string()).is_err());
         assert!(folder_name(" ".to_string()).is_err());
@@ -1773,9 +1733,16 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(page.items.len(), 3);
-            let detail = get_message(inbox.raw_path.clone(), page.items[0].uid)
-                .await
-                .unwrap();
+            let detail = get_message(
+                inbox.raw_path.clone(),
+                page.items[0].uid,
+                MessageContext {
+                    account_email: read_account().unwrap().email,
+                    uid_validity: page.uid_validity.unwrap(),
+                },
+            )
+            .await
+            .unwrap();
             let envelope = format!(
                 "{} {} {}",
                 detail.summary.from_name, detail.summary.from_address, detail.summary.subject
@@ -1810,4 +1777,268 @@ mod tests {
             assert!(labels.iter().any(|label| label.name == "с_хуями"));
         });
     }
+}
+
+async fn store_flags<
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + std::fmt::Debug,
+>(
+    session: &mut Session<S>,
+    set: &str,
+    query: &str,
+) -> Result<(), String> {
+    session
+        .run_command_and_check_ok(format!("UID STORE {set} {query}"))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+#[path = "audit_tests.rs"]
+mod audit_tests;
+
+fn write_unique_attachment(
+    directory: &Path,
+    filename: &str,
+    contents: &[u8],
+) -> Result<PathBuf, String> {
+    use std::io::Write;
+    let name = Path::new(filename);
+    let stem = name
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Вложение");
+    let extension = name
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| format!(".{s}"))
+        .unwrap_or_default();
+    for number in 0..100_000 {
+        let path = directory.join(if number == 0 {
+            filename.to_string()
+        } else {
+            format!("{stem} ({number}){extension}")
+        });
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(mut file) => {
+                if let Err(error) = file.write_all(contents) {
+                    let _ = fs::remove_file(&path);
+                    return Err(format!("Не удалось сохранить вложение: {error}"));
+                }
+                return Ok(path);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(format!("Не удалось сохранить вложение: {error}")),
+        }
+    }
+    Err("Слишком много вложений с одинаковым именем".into())
+}
+fn unique_draft_directory(base: &Path, uid: u32) -> Result<PathBuf, String> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    fs::create_dir_all(base).map_err(|e| e.to_string())?;
+    loop {
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = base.join(format!("{}-{uid}-{n}", std::process::id()));
+        match fs::create_dir(&path) {
+            Ok(()) => return Ok(path),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+}
+
+async fn change_label_mailboxes<
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + std::fmt::Debug,
+>(
+    session: &mut Session<S>,
+    old: &str,
+    new: Option<&str>,
+) -> Result<Vec<String>, String> {
+    let mailboxes = session
+        .list(Some(""), Some("*"))
+        .await
+        .map_err(|e| e.to_string())?
+        .try_collect::<Vec<_>>()
+        .await
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .filter(|name| {
+            !name
+                .attributes()
+                .iter()
+                .any(|a| matches!(a, async_imap::types::NameAttribute::NoSelect))
+        })
+        .map(|name| name.name().to_string())
+        .collect::<Vec<_>>();
+    for mailbox in &mailboxes {
+        session.select(mailbox).await.map_err(|e| e.to_string())?;
+        let mut uids = session
+            .uid_search(format!("KEYWORD {old}"))
+            .await
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .collect();
+        let set = uid_set(&mut uids);
+        if !set.is_empty() {
+            if let Some(new) = new {
+                store_flags(session, &set, &format!("+FLAGS.SILENT ({new})")).await?;
+            }
+            store_flags(session, &set, &format!("-FLAGS.SILENT ({old})")).await?;
+        }
+    }
+    Ok(mailboxes)
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MessageContext {
+    account_email: String,
+    uid_validity: u32,
+}
+fn check_account(actual: &str, expected: &str) -> Result<(), String> {
+    if actual != expected {
+        return Err("Аккаунт изменился. Откройте письмо заново".into());
+    }
+    Ok(())
+}
+impl MessageContext {
+    fn check(&self, email: &str, validity: Option<u32>) -> Result<(), String> {
+        check_account(email, &self.account_email)?;
+        if validity != Some(self.uid_validity) {
+            return Err("Папка изменилась. Обновите список писем".into());
+        }
+        Ok(())
+    }
+}
+async fn connect_context(context: &MessageContext) -> Result<(Account, ImapSession), String> {
+    let (account, password) = load_account()?;
+    check_account(&account.email, &context.account_email)?;
+    connect_with(account, password).await
+}
+
+fn replace_credentials(
+    previous: &[Option<String>],
+    password: &str,
+    mut write: impl FnMut(usize, Option<&str>) -> Result<(), String>,
+    persist: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    for index in 0..previous.len() {
+        if let Err(error) = write(index, Some(password)) {
+            return Err(rollback_credentials(&previous[..=index], &mut write, error));
+        }
+    }
+    persist().map_err(|error| rollback_credentials(previous, &mut write, error))
+}
+fn rollback_credentials(
+    previous: &[Option<String>],
+    write: &mut impl FnMut(usize, Option<&str>) -> Result<(), String>,
+    error: String,
+) -> String {
+    let mut failed = Vec::new();
+    for (index, value) in previous.iter().enumerate() {
+        if write(index, value.as_deref()).is_err() {
+            failed.push(index + 1);
+        }
+    }
+    if failed.is_empty() {
+        error
+    } else {
+        format!("{error}; не удалось восстановить хранилища {failed:?}")
+    }
+}
+
+async fn finish_session<
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + std::fmt::Debug,
+>(
+    session: &mut Session<S>,
+    timeout: Duration,
+) {
+    let _ = tokio::time::timeout(timeout, session.logout()).await;
+}
+
+async fn watch_loop<S, C, F>(
+    mut connect: C,
+    raw_path: &str,
+    notify: impl Fn(),
+    retry: Duration,
+    poll: Duration,
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + std::fmt::Debug,
+    C: FnMut() -> F,
+    F: std::future::Future<Output = Result<Session<S>, String>>,
+{
+    loop {
+        let result = match connect().await {
+            Ok(session) => watch_session(session, raw_path, &notify).await,
+            Err(_) => {
+                tokio::time::sleep(retry).await;
+                continue;
+            }
+        };
+        tokio::time::sleep(if matches!(result, Ok(false)) {
+            poll
+        } else {
+            retry
+        })
+        .await;
+    }
+}
+async fn watch_session<
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + std::fmt::Debug,
+>(
+    mut session: Session<S>,
+    raw_path: &str,
+    notify: &impl Fn(),
+) -> Result<bool, String> {
+    let supports_idle = tokio::time::timeout(TIMEOUT, session.capabilities())
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?
+        .has_str("IDLE");
+    tokio::time::timeout(TIMEOUT, session.select(raw_path))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+    notify();
+    if !supports_idle {
+        finish_session(&mut session, Duration::from_secs(2)).await;
+        return Ok(false);
+    }
+    let mut idle = session.idle();
+    tokio::time::timeout(TIMEOUT, idle.init())
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+    let (wait, _interrupt) = idle.wait();
+    let changed = tokio::time::timeout(Duration::from_secs(25 * 60), wait).await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), idle.done()).await;
+    if matches!(
+        changed,
+        Ok(Ok(async_imap::extensions::idle::IdleResponse::NewData(_)))
+    ) {
+        notify();
+    }
+    Ok(true)
+}
+
+async fn select_mailbox<
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + std::fmt::Debug,
+>(
+    session: &mut Session<S>,
+    email: &str,
+    raw_path: &str,
+    context: Option<&MessageContext>,
+) -> Result<async_imap::types::Mailbox, String> {
+    let mailbox = tokio::time::timeout(TIMEOUT, session.select(raw_path))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+    cache::observe_generation(email, raw_path, mailbox.uid_validity)?;
+    if let Some(context) = context {
+        context.check(email, mailbox.uid_validity)?;
+    }
+    Ok(mailbox)
 }

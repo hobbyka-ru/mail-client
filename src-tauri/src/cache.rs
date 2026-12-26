@@ -4,10 +4,11 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{
     collections::HashSet,
     fs,
+    io::Write,
     path::{Path, PathBuf},
 };
 
-pub(crate) const CACHE_VERSION: u8 = 2;
+pub(crate) const CACHE_VERSION: u8 = 3;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -42,18 +43,15 @@ fn read_json<T: DeserializeOwned>(path: PathBuf) -> Option<T> {
 fn write_json<T: Serialize>(path: PathBuf, value: &T) -> Result<(), String> {
     let parent = path.parent().ok_or("Некорректный путь кеша")?;
     fs::create_dir_all(parent).map_err(|error| format!("Не удалось создать кеш: {error}"))?;
-    let temporary = path.with_extension("new");
-    fs::write(
-        &temporary,
-        serde_json::to_vec(value)
-            .map_err(|error| format!("Не удалось подготовить кеш: {error}"))?,
-    )
-    .map_err(|error| format!("Не удалось записать кеш: {error}"))?;
-    if path.exists() {
-        // Cache is disposable: this Windows-compatible replacement avoids ever parsing a partial file.
-        let _ = fs::remove_file(&path);
-    }
-    fs::rename(&temporary, &path).map_err(|error| format!("Не удалось сохранить кеш: {error}"))
+    let bytes = serde_json::to_vec(value)
+        .map_err(|error| format!("Не удалось подготовить кеш: {error}"))?;
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)
+        .map_err(|error| format!("Не удалось создать временный файл кеша: {error}"))?;
+    temporary.write_all(&bytes)
+        .map_err(|error| format!("Не удалось записать кеш: {error}"))?;
+    temporary.persist(&path)
+        .map_err(|error| format!("Не удалось сохранить кеш: {error}"))?;
+    Ok(())
 }
 
 pub fn read_folders(email: &str) -> Vec<Folder> {
@@ -127,10 +125,25 @@ pub fn read_page(email: &str, raw_path: &str) -> Option<CachedPage> {
             .join("folders")
             .join(format!("{}.json", scope(raw_path))),
     )?;
-    (cached.version == CACHE_VERSION).then_some(cached)
+    let observed: Option<Option<u32>> = read_json(
+        root(email)
+            .ok()?
+            .join("generations")
+            .join(format!("{}.json", scope(raw_path))),
+    );
+    (cached.version == CACHE_VERSION && observed.is_none_or(|value| value == cached.uid_validity))
+        .then_some(cached)
 }
 
 pub fn write_page(email: &str, raw_path: &str, page: &CachedPage) -> Result<(), String> {
+    let observed: Option<Option<u32>> = read_json(
+        root(email)?
+            .join("generations")
+            .join(format!("{}.json", scope(raw_path))),
+    );
+    if observed.is_some_and(|value| value != page.uid_validity) {
+        return Err("Поколение папки изменилось".into());
+    }
     write_json(
         root(email)?
             .join("folders")
@@ -184,11 +197,13 @@ pub fn search_messages(email: &str, raw_path: &str, query: &str) -> Vec<MessageS
 
 pub fn read_detail(email: &str, raw_path: &str, uid: u32) -> Option<MessageDetail> {
     let page = read_page(email, raw_path)?;
-    read_detail_at(
+    let mut detail = read_detail_at(
         &root(email).ok()?.join("details").join(scope(raw_path)),
         uid,
         page.uid_validity,
-    )
+    )?;
+    detail.summary = page.page.items.iter().find(|item| item.uid == uid)?.clone();
+    Some(detail)
 }
 
 fn read_detail_at(path: &Path, uid: u32, uid_validity: Option<u32>) -> Option<MessageDetail> {
@@ -318,6 +333,33 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_cache_writers_publish_complete_snapshots() {
+        use std::{sync::Barrier, thread};
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("snapshot.json");
+        let writer_count = 8;
+        let start = Barrier::new(writer_count);
+        thread::scope(|threads| {
+            for writer in 0..writer_count {
+                let path = &path;
+                let start = &start;
+                threads.spawn(move || {
+                    let snapshot = vec![writer; 8192];
+                    start.wait();
+                    for _ in 0..8 {
+                        write_json(path.clone(), &snapshot).unwrap();
+                        let stored = read_json::<Vec<usize>>(path.clone()).unwrap();
+                        assert_eq!(stored.len(), snapshot.len());
+                        assert!(stored.iter().all(|item| *item == stored[0]));
+                    }
+                });
+            }
+        });
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+    }
+
+    #[test]
     fn invalid_json_is_a_cache_miss() {
         let path =
             std::env::temp_dir().join(format!("yandex-mail-cache-{}.json", std::process::id()));
@@ -380,6 +422,7 @@ mod tests {
                 uid_validity: Some(1),
                 uid_next: Some(8),
                 page: MessagePage {
+                    uid_validity: Some(1),
                     items: vec![summary.clone()],
                     total: 1,
                     unseen: 1,
@@ -389,6 +432,16 @@ mod tests {
         .unwrap();
         write_detail(&email, raw_path, Some(1), &detail).unwrap();
         assert!(read_detail(&email, raw_path, 7).is_some());
+        update_messages(
+            &email,
+            raw_path,
+            &HashSet::from([7]),
+            "seen",
+            Some(true),
+            None,
+        );
+        assert!(read_detail(&email, raw_path, 7).unwrap().summary.seen);
+
         write_page(
             &email,
             raw_path,
@@ -397,6 +450,7 @@ mod tests {
                 uid_validity: Some(2),
                 uid_next: Some(8),
                 page: MessagePage {
+                    uid_validity: Some(1),
                     items: vec![summary],
                     total: 1,
                     unseen: 1,
@@ -404,6 +458,9 @@ mod tests {
             },
         )
         .unwrap();
+        assert!(read_detail(&email, raw_path, 7).is_none());
+        observe_generation(&email, raw_path, Some(3)).unwrap();
+        assert!(read_page(&email, raw_path).is_none());
         assert!(read_detail(&email, raw_path, 7).is_none());
         purge(&email);
     }
@@ -437,6 +494,7 @@ mod tests {
                 uid_validity: Some(1),
                 uid_next: Some(61),
                 page: MessagePage {
+                    uid_validity: Some(1),
                     items: items.clone(),
                     total: 60,
                     unseen: 60,
@@ -467,4 +525,36 @@ mod tests {
         println!("cached_full_text_search_100={:?}", started.elapsed());
         purge(&email);
     }
+}
+
+pub fn observe_generation(
+    email: &str,
+    raw_path: &str,
+    validity: Option<u32>,
+) -> Result<(), String> {
+    let root = root(email)?;
+    let path = root
+        .join("generations")
+        .join(format!("{}.json", scope(raw_path)));
+    let previous: Option<Option<u32>> = read_json(path.clone());
+    if previous != Some(validity) {
+        for target in [root
+            .join("folders")
+            .join(format!("{}.json", scope(raw_path)))]
+        {
+            match fs::remove_file(target) {
+                Ok(()) => (),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        let details = root.join("details").join(scope(raw_path));
+        match fs::remove_dir_all(details) {
+            Ok(()) => (),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e.to_string()),
+        }
+        write_json(path, &validity)?;
+    }
+    Ok(())
 }

@@ -1,4 +1,3 @@
-/* Hallmark · pre-emit critique: P4 H4 E4 S5 R5 V4 · genre: atmospheric · macrostructure: Workbench · tone: utilitarian · anchor hue: amber · designed-as-app · contrast: pass (40–41) */
 :root {
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   color: var(--color-ink); background: var(--color-paper); font-synthesis: none;
@@ -180,7 +179,6 @@ button { cursor: pointer; }
 .account-screen .compose-button { margin-top: 10px; }
 @media (max-width: 1120px) { .sidebar { width: 210px; flex-basis: 210px; } .message-column.with-reader { flex-basis: 44%; } .reader-content { padding: 20px; } }
 
-/* Dark product shell. Kept as a single override layer so mail behaviour remains untouched. */
 html, body { background: var(--color-paper); overflow-x: clip; }
 button, input, textarea, select { color: inherit; }
 button:focus-visible, input:focus-visible, select:focus-visible, [contenteditable]:focus-visible { outline: 2px solid var(--color-focus); outline-offset: 2px; }

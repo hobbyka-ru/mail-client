@@ -1,0 +1,12 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+if command -v pnpm >/dev/null 2>&1; then pnpm() { command pnpm "$@"; }; else pnpm() { npx --yes pnpm@9.15.0 "$@"; }; fi
+pnpm install --frozen-lockfile --ignore-scripts
+pnpm test
+pnpm build
+if command -v cargo >/dev/null 2>&1; then
+  cargo test --manifest-path src-tauri/Cargo.toml
+else
+  echo "cargo not found: Rust tests of the desktop shell skipped" >&2
+fi
